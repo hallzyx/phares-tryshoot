@@ -34,8 +34,11 @@ export async function attributeSponsoredFee(args: {
   gasUsed: bigint;
   baseFeePerGas: bigint;
 }): Promise<FeeAttribution> {
+  if (args.gasUsed < 0n) throw new Error("gasUsed must be non-negative");
+  if (args.baseFeePerGas < 0n) throw new Error("baseFeePerGas must be non-negative");
   if (hexToBytes(args.raw)[0] !== 0x53) throw new Error("fee attribution expects a type 0x53 raw transaction");
   const tx = decodeSponsored(args.raw);
+  if (args.gasUsed > tx.gasLimit) throw new Error("gasUsed exceeds gasLimit");
   const sender = await recoverSender(tx);
   const price = effectiveGasPrice(args.baseFeePerGas, tx.maxFeePerGas, tx.maxPriorityFeePerGas);
   const obligationWei = args.gasUsed * price;

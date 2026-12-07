@@ -7,6 +7,7 @@ export const PAYER_AUTHORIZATION_MAGIC = 0x00;
 export const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 export const HALF_N = SECP256K1_N / 2n;
 const UINT64_MAX = (1n << 64n) - 1n;
+const UINT256_MAX = (1n << 256n) - 1n;
 
 export interface AccessListEntry {
   address: Hex;
@@ -53,10 +54,16 @@ export function senderDigest(tx: UnsignedSponsored): Hex {
   return keccak256(concat([new Uint8Array([TX_TYPE]), payload]));
 }
 
-export function payerDigest(tx: Pick<UnsignedSponsored, "chainId" | "nonce" | "maxPriorityFeePerGas" | "maxFeePerGas" | "gasLimit">, sender: Hex): Hex {
+export function payerDigest(
+  tx: Pick<UnsignedSponsored, "chainId" | "nonce" | "maxPriorityFeePerGas" | "maxFeePerGas" | "gasLimit">,
+  sender: Hex,
+): Hex {
+  if (tx.maxFeePerGas < tx.maxPriorityFeePerGas) throw new Error("maxFeePerGas < maxPriorityFeePerGas");
+  const senderBytes = addressBytes(sender);
+  if (bytesToUint(senderBytes) === 0n) throw new Error("sender must be a non-zero address");
   const payload = encodeRlp([
     rawUint64(tx.chainId),
-    addressBytes(sender),
+    senderBytes,
     rawUint64(tx.nonce),
     rawUint64(tx.maxPriorityFeePerGas),
     rawUint64(tx.maxFeePerGas),
@@ -68,12 +75,11 @@ export function payerDigest(tx: Pick<UnsignedSponsored, "chainId" | "nonce" | "m
 export async function signSender(tx: UnsignedSponsored, privateKey: Hex): Promise<SponsoredTransaction> {
   const digest = senderDigest(tx);
   const signature = await sign({ hash: digest, privateKey });
-  return {
-    ...tx,
-    yParity: signature.yParity ?? 0,
-    r: BigInt(signature.r),
-    s: BigInt(signature.s),
-  };
+  const yParity = resolveYParity(signature);
+  const r = BigInt(signature.r);
+  const s = BigInt(signature.s);
+  assertSignature(yParity, r, s);
+  return { ...tx, yParity, r, s };
 }
 
 export async function signEoaPayer(
@@ -83,7 +89,7 @@ export async function signEoaPayer(
 ): Promise<Hex> {
   const digest = payerDigest(tx, sender);
   const signature = await sign({ hash: digest, privateKey: payerPrivateKey });
-  return packSignature(signature.r, signature.s, signature.yParity ?? 0);
+  return packSignature(signature.r, signature.s, resolveYParity(signature));
 }
 
 export function packSignature(r: Hex, s: Hex, yParity: number): Hex {
@@ -91,6 +97,7 @@ export function packSignature(r: Hex, s: Hex, yParity: number): Hex {
   const rb = hexToBytes(r);
   const sb = hexToBytes(s);
   if (rb.length !== 32 || sb.length !== 32) throw new Error("r and s must be 32 bytes");
+  assertSignature(yParity, bytesToUint(rb), bytesToUint(sb));
   const out = new Uint8Array(65);
   out.set(rb, 0);
   out.set(sb, 32);
@@ -110,6 +117,7 @@ export function unpackSignature(payerData: Hex): { r: bigint; s: bigint; yParity
 }
 
 export async function recoverSender(tx: SponsoredTransaction): Promise<Hex> {
+  assertSignature(tx.yParity, tx.r, tx.s);
   return recoverAddress({
     hash: senderDigest(tx),
     signature: { r: toWord(tx.r), s: toWord(tx.s), yParity: tx.yParity },
@@ -126,15 +134,18 @@ export async function recoverEoaPayer(tx: SponsoredTransaction, sender: Hex): Pr
 
 export function decodeSponsored(raw: Hex | Uint8Array): SponsoredTransaction {
   const bytes = typeof raw === "string" ? hexToBytes(raw) : raw;
-  if (bytes[0] !== TX_TYPE) throw new Error("not a type 0x53 transaction");
+  if (bytes.length === 0 || bytes[0] !== TX_TYPE) throw new Error("not a type 0x53 transaction");
   const decoded = decodeRlp(bytes.slice(1));
   if (!Array.isArray(decoded) || decoded.length !== 14) {
     throw new Error(`sponsored payload must have 14 fields, got ${Array.isArray(decoded) ? decoded.length : "bytes"}`);
   }
   const toBytes = asBytes(decoded[5], "to");
+  if (toBytes.length !== 0 && toBytes.length !== 20) throw new Error("to must be empty or 20 bytes");
   const payer = addressFrom(decoded[9], "payer");
   if (payer === "0x0000000000000000000000000000000000000000") throw new Error("payer is zero");
-  const yParity = Number(uintFrom(decoded[11], "yParity"));
+  const yParityRaw = uintFrom(decoded[11], "yParity");
+  if (yParityRaw !== 0n && yParityRaw !== 1n) throw new Error("yParity must be 0 or 1");
+  const yParity = Number(yParityRaw);
   const r = uintFrom(decoded[12], "r");
   const s = uintFrom(decoded[13], "s");
   assertSignature(yParity, r, s);
@@ -144,8 +155,8 @@ export function decodeSponsored(raw: Hex | Uint8Array): SponsoredTransaction {
     maxPriorityFeePerGas: asUint64(uintFrom(decoded[2], "maxPriorityFeePerGas"), "maxPriorityFeePerGas"),
     maxFeePerGas: asUint64(uintFrom(decoded[3], "maxFeePerGas"), "maxFeePerGas"),
     gasLimit: asUint64(uintFrom(decoded[4], "gasLimit"), "gasLimit"),
-    to: toBytes.length === 0 ? null : addressFrom(decoded[5], "to"),
-    value: uintFrom(decoded[6], "value"),
+    to: toBytes.length === 0 ? null : bytesToHex(toBytes),
+    value: asUint256(uintFrom(decoded[6], "value"), "value"),
     data: bytesToHex(asBytes(decoded[7], "data")),
     accessList: decodeAccessList(decoded[8]),
     payer,
@@ -159,6 +170,10 @@ export function decodeSponsored(raw: Hex | Uint8Array): SponsoredTransaction {
 }
 
 export function effectiveGasPrice(baseFeePerGas: bigint, maxFeePerGas: bigint, maxPriorityFeePerGas: bigint): bigint {
+  if (baseFeePerGas < 0n || maxFeePerGas < 0n || maxPriorityFeePerGas < 0n) {
+    throw new Error("fee parameters must be non-negative");
+  }
+  if (maxFeePerGas < maxPriorityFeePerGas) throw new Error("maxFeePerGas < maxPriorityFeePerGas");
   if (maxFeePerGas < baseFeePerGas) throw new Error("maxFeePerGas is below base fee");
   const room = maxFeePerGas - baseFeePerGas;
   const priority = maxPriorityFeePerGas < room ? maxPriorityFeePerGas : room;
@@ -166,6 +181,7 @@ export function effectiveGasPrice(baseFeePerGas: bigint, maxFeePerGas: bigint, m
 }
 
 export function settlementCharged(lockedPrev: bigint, lockedFinal: bigint, owed: bigint): bigint {
+  if (lockedPrev < 0n || lockedFinal < 0n || owed < 0n) throw new Error("settlement amounts must be non-negative");
   return minBigint(owed, lockedPrev, lockedFinal);
 }
 
@@ -180,7 +196,7 @@ function unsignedItems(tx: UnsignedSponsored): Rlp[] {
     rawUint64(tx.maxFeePerGas),
     rawUint64(tx.gasLimit),
     tx.to === null ? new Uint8Array() : addressBytes(tx.to),
-    rawUint(tx.value),
+    rawUint256(tx.value),
     hexToBytes(tx.data),
     encodeAccessList(tx.accessList),
     addressBytes(tx.payer),
@@ -218,6 +234,12 @@ function decodeAccessList(item: Rlp): AccessListEntry[] {
   });
 }
 
+function resolveYParity(signature: { yParity?: number; v?: bigint }): number {
+  if (signature.yParity === 0 || signature.yParity === 1) return signature.yParity;
+  if (signature.v === 27n || signature.v === 28n) return Number(signature.v - 27n);
+  throw new Error("missing or invalid signature parity");
+}
+
 function addressBytes(address: Hex): Uint8Array {
   const bytes = hexToBytes(address);
   if (bytes.length !== 20) throw new Error("address must be 20 bytes");
@@ -234,8 +256,17 @@ function rawUint64(value: bigint): Uint8Array {
   return rawUint(asUint64(value));
 }
 
+function rawUint256(value: bigint): Uint8Array {
+  return rawUint(asUint256(value, "value"));
+}
+
 function asUint64(value: bigint, label = "field"): bigint {
   if (value < 0n || value > UINT64_MAX) throw new Error(`${label} does not fit uint64`);
+  return value;
+}
+
+function asUint256(value: bigint, label = "field"): bigint {
+  if (value < 0n || value > UINT256_MAX) throw new Error(`${label} does not fit uint256`);
   return value;
 }
 

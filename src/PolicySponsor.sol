@@ -24,6 +24,12 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         "Voucher(address sender,address target,bytes4 selector,bytes32 dataHash,uint64 maxGasLimit,uint256 maxFeePerGas,uint256 maxPriorityFeePerGas,uint256 maxValue,uint256 nonce,uint256 expiry)"
     );
 
+    uint256 private constant _NOT_ENTERED = 1;
+    uint256 private constant _ENTERED = 2;
+    /// @dev Minimum ABI byte length of `(Voucher, bytes)` with a 65-byte signature:
+    ///      10 static words (320) + bytes offset (32) + bytes length (32) + 65 sig bytes = 449.
+    uint256 private constant _MIN_VOUCHER_BYTES = 449;
+
     enum VoucherMode {
         Off,
         Optional,
@@ -56,19 +62,42 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
     }
 
     error ZeroAddress();
+    error ZeroAmount();
     error Frozen(address user);
     error CapExceeded();
+    error InsufficientQuota();
+    error InsufficientBalance();
     error PeriodInvalid();
-    error RegistryUnset();
-    error NothingToDeposit();
+    error ReentrantCall();
+    error NativeTransferFailed();
 
     event TargetAllowed(address indexed target, bool allowed);
     event SelectorAllowed(address indexed target, bytes4 indexed selector, bool allowed);
+    event EmptyCalldataAllowed(address indexed target, bool allowed);
+    event SelectorGasCapSet(address indexed target, bytes4 indexed selector, uint64 gasCap);
     event SignerSet(address indexed signer, bool allowed);
+    event VoucherModeSet(VoucherMode mode);
+    event VoucherRevoked(address indexed sender, uint256 indexed nonce);
+    event CapsSet(
+        uint64 maxGasLimit,
+        uint256 maxFeePerGasCap,
+        uint256 maxPriorityFeePerGasCap,
+        uint256 maxValue,
+        uint256 maxDataLength,
+        uint256 maxPayerDataLength
+    );
+    event MaxReservePerTxSet(uint256 maxReservePerTx);
+    event PeriodSecondsSet(uint256 indexed epoch, uint256 periodStart, uint256 periodSeconds, uint256 carriedGlobalSpent);
+    event DefaultPeriodBudgetSet(uint256 budget);
+    event UserPeriodBudgetSet(address indexed user, uint256 budget, bool custom);
+    event GlobalPeriodBudgetSet(uint256 budget);
     event GlobalCapSet(uint256 cap);
     event GlobalCredited(address indexed admin, uint256 amount, uint256 remaining);
+    event GlobalDebited(address indexed admin, uint256 amount, uint256 remaining);
     event UserCredited(address indexed user, uint256 amount, uint256 remaining);
+    event UserDebited(address indexed user, uint256 amount, uint256 remaining);
     event QuotaFrozen(address indexed user, bool frozen);
+    event UserBlockedSet(address indexed user, bool blocked);
     event Sponsored(
         address indexed sender,
         uint64 indexed nonce,
@@ -81,6 +110,10 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
     event BreakerTripped(address indexed by, string reason);
     event BreakerReset(address indexed by);
     event Deposited(address indexed registry, uint256 amount);
+    event RegistryMaxGasPriceSet(uint256 maxGasPrice);
+    event RegistryWithdrawRequested(uint256 amount);
+    event RegistryClaimed(uint256 amount);
+    event NativeWithdrawn(address indexed to, uint256 amount);
 
     address public immutable registry;
 
@@ -90,12 +123,16 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
     uint256 public maxValue;
     uint256 public maxDataLength;
     uint256 public maxPayerDataLength;
+    uint256 public maxReservePerTx;
+    uint256 public periodEpoch;
+    uint256 public periodStart;
     uint256 public periodSeconds;
     uint256 public defaultPeriodBudget;
     uint256 public globalPeriodBudget;
     uint256 public globalCap;
     uint256 public globalRemaining;
     uint256 public totalGlobalCredited;
+    uint256 public totalGlobalRevoked;
     uint256 public totalConsumed;
     VoucherMode public voucherMode;
     bool public paused;
@@ -104,21 +141,33 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
 
     mapping(address => bool) public targetAllowed;
     mapping(address => mapping(bytes4 => bool)) public selectorAllowed;
+    mapping(address => bool) public emptyCalldataAllowed;
+    mapping(address => mapping(bytes4 => uint64)) public selectorGasCap;
     mapping(address => bool) public signers;
     mapping(address => uint256) public userQuota;
     mapping(address => uint256) public userCredited;
+    mapping(address => uint256) public userRevoked;
     mapping(address => uint256) public userConsumed;
     mapping(address => uint256) public userPeriodBudget;
+    mapping(address => bool) public hasCustomPeriodBudget;
     mapping(address => bool) public quotaFrozen;
-    mapping(address => mapping(uint256 => uint256)) public periodSpent;
-    mapping(uint256 => uint256) public globalPeriodSpent;
+    mapping(address => bool) public userBlocked;
+    mapping(uint256 => mapping(address => mapping(uint256 => uint256))) public periodSpentByEpoch;
+    mapping(uint256 => mapping(uint256 => uint256)) public globalPeriodSpentByEpoch;
     mapping(address => mapping(uint64 => bool)) public txNonceUsed;
     mapping(address => mapping(uint256 => bool)) public voucherUsed;
 
-    bool private _entered;
+    uint256 private _status = _NOT_ENTERED;
+
+    modifier nonReentrant() {
+        if (_status == _ENTERED) revert ReentrantCall();
+        _status = _ENTERED;
+        _;
+        _status = _NOT_ENTERED;
+    }
 
     constructor(address admin, address registry_, address initialSigner) EIP712("PolicySponsor", "1") {
-        if (admin == address(0)) revert ZeroAddress();
+        if (admin == address(0) || registry_ == address(0)) revert ZeroAddress();
         registry = registry_;
         _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(POLICY_ROLE, admin);
@@ -133,6 +182,8 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         maxValue = 0;
         maxDataLength = 4096;
         maxPayerDataLength = 1024;
+        maxReservePerTx = 0.05 ether;
+        periodStart = block.timestamp;
         periodSeconds = 1 days;
         defaultPeriodBudget = 1 ether;
         globalPeriodBudget = 10 ether;
@@ -143,15 +194,22 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
 
     /// @inheritdoc ISponsor
     function willPay(PaymentContext calldata ctx) external override returns (bool willing) {
-        if (_entered) return false;
-        _entered = true;
+        if (_status == _ENTERED) return false;
+        _status = _ENTERED;
         Decision memory decision = _evaluate(ctx);
         if (decision.ok) {
             _consume(decision);
-            emit Sponsored(decision.sender, decision.nonce, decision.target, decision.selector, decision.reserve, decision.value);
+            emit Sponsored(
+                decision.sender,
+                decision.nonce,
+                decision.target,
+                decision.selector,
+                decision.reserve,
+                decision.value
+            );
             willing = true;
         }
-        _entered = false;
+        _status = _NOT_ENTERED;
     }
 
     /// @notice Same decision as `willPay` without writing. `eth_call` it `from` the sender.
@@ -160,9 +218,20 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         return (decision.ok, decision.reserve);
     }
 
+    function currentPeriod() public view returns (uint256) {
+        return (block.timestamp - periodStart) / periodSeconds;
+    }
+
+    function periodSpent(address user, uint256 period) external view returns (uint256) {
+        return periodSpentByEpoch[periodEpoch][user][period];
+    }
+
+    function globalPeriodSpent(uint256 period) external view returns (uint256) {
+        return globalPeriodSpentByEpoch[periodEpoch][period];
+    }
+
     function effectivePeriodBudget(address user) public view returns (uint256) {
-        uint256 custom = userPeriodBudget[user];
-        return custom == 0 ? defaultPeriodBudget : custom;
+        return hasCustomPeriodBudget[user] ? userPeriodBudget[user] : defaultPeriodBudget;
     }
 
     function hashVoucher(Voucher calldata voucher) external view returns (bytes32) {
@@ -173,11 +242,51 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         return _domainSeparatorV4();
     }
 
-    function depositToRegistry() external payable onlyRole(QUOTA_ROLE) {
-        if (registry == address(0)) revert RegistryUnset();
-        if (msg.value == 0) revert NothingToDeposit();
-        ISponsorRegistry(registry).lock{value: msg.value}();
+    /// @notice Deposit `msg.value` directly into SponsorRegistry for this payer.
+    function depositToRegistry() external payable onlyRole(QUOTA_ROLE) nonReentrant {
+        if (msg.value == 0) revert ZeroAmount();
         emit Deposited(registry, msg.value);
+        ISponsorRegistry(registry).lock{value: msg.value}();
+    }
+
+    /// @notice Lock native balance already held by this contract into SponsorRegistry.
+    function depositBalanceToRegistry(uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) nonReentrant {
+        if (amount == 0) revert ZeroAmount();
+        if (amount > address(this).balance) revert InsufficientBalance();
+        emit Deposited(registry, amount);
+        ISponsorRegistry(registry).lock{value: amount}();
+    }
+
+    /// @notice Configure the vault's `max_gasprice` on SponsorRegistry (affects water level W).
+    function setRegistryMaxGasPrice(uint256 maxGasPrice) external onlyRole(DEFAULT_ADMIN_ROLE) nonReentrant {
+        emit RegistryMaxGasPriceSet(maxGasPrice);
+        ISponsorRegistry(registry).setMaxGasPrice(maxGasPrice);
+    }
+
+    /// @notice Initiate a vault withdrawal on SponsorRegistry. Note: a pending withdrawal
+    ///         suspends protocol sponsorship eligibility until claimed.
+    function requestRegistryWithdraw(uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) nonReentrant {
+        if (amount == 0) revert ZeroAmount();
+        emit RegistryWithdrawRequested(amount);
+        ISponsorRegistry(registry).withdraw(amount);
+    }
+
+    /// @notice Claim matured withdrawals from SponsorRegistry back into this contract.
+    function claimFromRegistry() external onlyRole(DEFAULT_ADMIN_ROLE) nonReentrant returns (uint256 claimed) {
+        uint256 before = address(this).balance;
+        ISponsorRegistry(registry).claim();
+        claimed = address(this).balance - before;
+        emit RegistryClaimed(claimed);
+    }
+
+    /// @notice Withdraw native PHRS held directly by this contract (e.g. claimed from registry).
+    function withdrawNative(address payable to, uint256 amount) external onlyRole(DEFAULT_ADMIN_ROLE) nonReentrant {
+        if (to == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
+        if (amount > address(this).balance) revert InsufficientBalance();
+        emit NativeWithdrawn(to, amount);
+        (bool ok,) = to.call{value: amount}("");
+        if (!ok) revert NativeTransferFailed();
     }
 
     function setTargetAllowed(address target, bool allowed) external onlyRole(POLICY_ROLE) {
@@ -192,6 +301,18 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         emit SelectorAllowed(target, selector, allowed);
     }
 
+    function setEmptyCalldataAllowed(address target, bool allowed) external onlyRole(POLICY_ROLE) {
+        if (target == address(0)) revert ZeroAddress();
+        emptyCalldataAllowed[target] = allowed;
+        emit EmptyCalldataAllowed(target, allowed);
+    }
+
+    function setSelectorGasCap(address target, bytes4 selector, uint64 gasCap) external onlyRole(POLICY_ROLE) {
+        if (target == address(0)) revert ZeroAddress();
+        selectorGasCap[target][selector] = gasCap;
+        emit SelectorGasCapSet(target, selector, gasCap);
+    }
+
     function setSigner(address signer, bool allowed) external onlyRole(POLICY_ROLE) {
         if (signer == address(0)) revert ZeroAddress();
         signers[signer] = allowed;
@@ -200,6 +321,13 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
 
     function setVoucherMode(VoucherMode mode) external onlyRole(POLICY_ROLE) {
         voucherMode = mode;
+        emit VoucherModeSet(mode);
+    }
+
+    function revokeVoucher(address sender, uint256 nonce) external onlyRole(POLICY_ROLE) {
+        if (sender == address(0)) revert ZeroAddress();
+        voucherUsed[sender][nonce] = true;
+        emit VoucherRevoked(sender, nonce);
     }
 
     function setCaps(
@@ -218,24 +346,55 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         maxValue = valueCap;
         maxDataLength = dataCap;
         maxPayerDataLength = payerDataCap;
+        emit CapsSet(gasLimitCap, feeCap, priorityCap, valueCap, dataCap, payerDataCap);
     }
 
-    function setPeriodSeconds(uint256 periodSeconds_) external onlyRole(POLICY_ROLE) {
+    function setMaxReservePerTx(uint256 cap) external onlyRole(POLICY_ROLE) {
+        maxReservePerTx = cap;
+        emit MaxReservePerTxSet(cap);
+    }
+
+    function setUserBlocked(address user, bool blocked) external onlyRole(POLICY_ROLE) {
+        if (user == address(0)) revert ZeroAddress();
+        userBlocked[user] = blocked;
+        emit UserBlockedSet(user, blocked);
+    }
+
+    /// @notice Update period length under QUOTA_ROLE. Starts a fresh epoch anchored at
+    ///         `block.timestamp` and carries over current global period spend so changing the
+    ///         period length cannot reset global spend or collide with historical buckets.
+    function setPeriodSeconds(uint256 periodSeconds_) external onlyRole(QUOTA_ROLE) {
         if (periodSeconds_ == 0 || periodSeconds_ > 365 days) revert PeriodInvalid();
+        uint256 carried = globalPeriodSpentByEpoch[periodEpoch][currentPeriod()];
+        periodEpoch += 1;
+        periodStart = block.timestamp;
         periodSeconds = periodSeconds_;
+        globalPeriodSpentByEpoch[periodEpoch][0] = carried;
+        emit PeriodSecondsSet(periodEpoch, periodStart, periodSeconds_, carried);
     }
 
     function setDefaultPeriodBudget(uint256 budget) external onlyRole(QUOTA_ROLE) {
         defaultPeriodBudget = budget;
+        emit DefaultPeriodBudgetSet(budget);
     }
 
     function setUserPeriodBudget(address user, uint256 budget) external onlyRole(QUOTA_ROLE) {
         if (user == address(0)) revert ZeroAddress();
+        hasCustomPeriodBudget[user] = true;
         userPeriodBudget[user] = budget;
+        emit UserPeriodBudgetSet(user, budget, true);
+    }
+
+    function clearUserPeriodBudget(address user) external onlyRole(QUOTA_ROLE) {
+        if (user == address(0)) revert ZeroAddress();
+        hasCustomPeriodBudget[user] = false;
+        userPeriodBudget[user] = 0;
+        emit UserPeriodBudgetSet(user, 0, false);
     }
 
     function setGlobalPeriodBudget(uint256 budget) external onlyRole(QUOTA_ROLE) {
         globalPeriodBudget = budget;
+        emit GlobalPeriodBudgetSet(budget);
     }
 
     function setGlobalCap(uint256 cap) external onlyRole(QUOTA_ROLE) {
@@ -245,6 +404,7 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
     }
 
     function creditGlobal(uint256 amount) external onlyRole(QUOTA_ROLE) {
+        if (amount == 0) revert ZeroAmount();
         uint256 next = globalRemaining + amount;
         if (next > globalCap) revert CapExceeded();
         globalRemaining = next;
@@ -252,16 +412,42 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         emit GlobalCredited(msg.sender, amount, next);
     }
 
+    function debitGlobal(uint256 amount) external onlyRole(QUOTA_ROLE) {
+        if (amount == 0) revert ZeroAmount();
+        if (amount > globalRemaining) revert InsufficientQuota();
+        globalRemaining -= amount;
+        totalGlobalRevoked += amount;
+        emit GlobalDebited(msg.sender, amount, globalRemaining);
+    }
+
     function creditUser(address user, uint256 amount) external onlyRole(QUOTA_ROLE) {
         if (user == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
         if (quotaFrozen[user]) revert Frozen(user);
         userQuota[user] += amount;
         userCredited[user] += amount;
         emit UserCredited(user, amount, userQuota[user]);
     }
 
-    function freezeQuota(address user, bool frozen) external onlyRole(QUOTA_ROLE) {
+    /// @notice Reduce a user's unspent quota. If the user's quota is frozen, requires DEFAULT_ADMIN_ROLE.
+    function debitUser(address user, uint256 amount) external onlyRole(QUOTA_ROLE) {
         if (user == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
+        if (quotaFrozen[user]) _checkRole(DEFAULT_ADMIN_ROLE);
+        if (amount > userQuota[user]) revert InsufficientQuota();
+        userQuota[user] -= amount;
+        userRevoked[user] += amount;
+        emit UserDebited(user, amount, userQuota[user]);
+    }
+
+    /// @notice QUOTA_ROLE may freeze a user's quota; unfreezing requires DEFAULT_ADMIN_ROLE.
+    function freezeQuota(address user, bool frozen) external {
+        if (user == address(0)) revert ZeroAddress();
+        if (frozen) {
+            _checkRole(QUOTA_ROLE);
+        } else {
+            _checkRole(DEFAULT_ADMIN_ROLE);
+        }
         quotaFrozen[user] = frozen;
         emit QuotaFrozen(user, frozen);
     }
@@ -292,9 +478,9 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         userConsumed[decision.sender] += decision.reserve;
         globalRemaining -= decision.reserve;
         totalConsumed += decision.reserve;
-        uint256 period = block.timestamp / periodSeconds;
-        periodSpent[decision.sender][period] += decision.reserve;
-        globalPeriodSpent[period] += decision.reserve;
+        uint256 period = currentPeriod();
+        periodSpentByEpoch[periodEpoch][decision.sender][period] += decision.reserve;
+        globalPeriodSpentByEpoch[periodEpoch][period] += decision.reserve;
         txNonceUsed[decision.sender][decision.nonce] = true;
         if (decision.useVoucher) voucherUsed[decision.sender][decision.voucherNonce] = true;
     }
@@ -304,6 +490,7 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         decision.nonce = ctx.nonce;
         if (paused || breakerTripped) return decision;
         if (msg.sender != ctx.sender || tx.origin != msg.sender || ctx.sender == address(0)) return decision;
+        if (userBlocked[ctx.sender]) return decision;
         if (ctx.chainId != block.chainid) return decision;
         if (ctx.calls.length != 1) return decision;
         if (ctx.payerData.length > maxPayerDataLength) return decision;
@@ -313,27 +500,47 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         if (call_.value > maxValue) return decision;
         if (!targetAllowed[call_.to]) return decision;
 
-        bytes4 selector = call_.data.length >= 4 ? bytes4(call_.data) : bytes4(0);
-        if (!selectorAllowed[call_.to][selector]) return decision;
+        bytes4 selector;
+        if (call_.data.length == 0) {
+            if (!emptyCalldataAllowed[call_.to]) return decision;
+            selector = bytes4(0);
+        } else {
+            if (call_.data.length < 4) return decision;
+            selector = bytes4(call_.data[:4]);
+            if (!selectorAllowed[call_.to][selector]) return decision;
+        }
 
-        if (ctx.gasLimit == 0 || ctx.gasLimit > maxGasLimit) return decision;
+        uint64 perSelectorCap = selectorGasCap[call_.to][selector];
+        uint64 effectiveGasCap = perSelectorCap != 0 && perSelectorCap < maxGasLimit ? perSelectorCap : maxGasLimit;
+        if (ctx.gasLimit == 0 || ctx.gasLimit > effectiveGasCap) return decision;
         if (ctx.maxFeePerGas == 0 || ctx.maxFeePerGas > maxFeePerGasCap) return decision;
+        if (ctx.maxFeePerGas < block.basefee) return decision;
         if (ctx.maxPriorityFeePerGas > ctx.maxFeePerGas) return decision;
         if (ctx.maxPriorityFeePerGas > maxPriorityFeePerGasCap) return decision;
         if (txNonceUsed[ctx.sender][ctx.nonce]) return decision;
         if (ctx.maxFeePerGas > type(uint256).max / ctx.gasLimit) return decision;
 
         uint256 reserve = uint256(ctx.gasLimit) * ctx.maxFeePerGas;
+        if (maxReservePerTx != 0 && reserve > maxReservePerTx) return decision;
         if (userQuota[ctx.sender] < reserve || globalRemaining < reserve) return decision;
 
-        uint256 period = block.timestamp / periodSeconds;
+        uint256 period = currentPeriod();
         uint256 userBudget = effectivePeriodBudget(ctx.sender);
-        if (periodSpent[ctx.sender][period] + reserve > userBudget) return decision;
-        if (globalPeriodSpent[period] + reserve > globalPeriodBudget) return decision;
+        if (reserve > userBudget || periodSpentByEpoch[periodEpoch][ctx.sender][period] > userBudget - reserve) {
+            return decision;
+        }
+        if (
+            reserve > globalPeriodBudget
+                || globalPeriodSpentByEpoch[periodEpoch][period] > globalPeriodBudget - reserve
+        ) {
+            return decision;
+        }
 
         bool useVoucher = false;
         uint256 voucherNonce = 0;
-        if (voucherMode == VoucherMode.Required || (voucherMode == VoucherMode.Optional && ctx.payerData.length != 0)) {
+        if (voucherMode == VoucherMode.Off) {
+            if (ctx.payerData.length != 0) return decision;
+        } else if (voucherMode == VoucherMode.Required || ctx.payerData.length != 0) {
             (bool voucherOk, uint256 nonce) = _voucherOk(ctx, call_, selector);
             if (!voucherOk) return decision;
             useVoucher = true;
@@ -367,8 +574,8 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         if (voucherUsed[ctx.sender][voucher.nonce]) return (false, 0);
 
         bytes32 digest = _hashTypedDataV4(_structHash(voucher));
-        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, signature);
-        if (err != ECDSA.RecoverError.NoError || !signers[recovered]) return (false, 0);
+        (address recovered, ECDSA.RecoverError err, bytes32 errArg) = ECDSA.tryRecover(digest, signature);
+        if (err != ECDSA.RecoverError.NoError || errArg != bytes32(0) || !signers[recovered]) return (false, 0);
         return (true, voucher.nonce);
     }
 
@@ -377,7 +584,7 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         view
         returns (bool ok, Voucher memory voucher, bytes memory signature)
     {
-        if (data.length == 0) return (false, voucher, signature);
+        if (data.length < _MIN_VOUCHER_BYTES) return (false, voucher, signature);
         try this.externalDecodeVoucher(data) returns (Voucher memory decoded, bytes memory sig) {
             return (true, decoded, sig);
         } catch {

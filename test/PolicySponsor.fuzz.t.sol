@@ -17,7 +17,7 @@ contract PolicySponsorFuzzTest is Test {
         alice = makeAddr("alice");
         vm.chainId(688689);
         vm.warp(1_700_000_000);
-        sponsor = new PolicySponsor(admin, address(0), address(0));
+        sponsor = new PolicySponsor(admin, address(0xBEEF), address(0));
         probe = new IdentityProbe();
         vm.startPrank(admin);
         sponsor.setGlobalCap(type(uint128).max);

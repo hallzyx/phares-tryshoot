@@ -4,10 +4,14 @@ import { bytesToHex, hexToBytes, keccak256, stringToHex, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { concat as concatBytes, decodeRlp, encodeRlp, type Rlp } from "../src/rlp.ts";
 import {
+  bigintToBytes,
   decodeSponsored,
+  effectiveGasPrice,
+  packSignature,
   payerDigest,
   recoverEoaPayer,
   recoverSender,
+  SECP256K1_N,
   senderDigest,
   serializeSponsoredHex,
   settlementCharged,
@@ -82,6 +86,37 @@ describe("spec vector", () => {
         }),
       /non-zero/,
     );
+  });
+
+  it("rejects malleable high-s signatures in recoverSender and packSignature (M-05)", async () => {
+    const highS = SECP256K1_N - tx.s;
+    const malleable = { ...tx, yParity: tx.yParity ^ 1, s: highS };
+    await assert.rejects(() => recoverSender(malleable), /s is not low/);
+    assert.throws(() => packSignature(word(tx.r), word(highS), tx.yParity ^ 1), /s is not low/);
+  });
+
+  it("rejects value exceeding uint256 on both encode and decode (M-05)", () => {
+    const huge = 1n << 256n;
+    assert.throws(() => serializeSponsoredHex({ ...tx, value: huge }), /uint256/);
+
+    const decoded = decodeRlp(hexToBytes(VECTOR.signed).slice(1));
+    assert.ok(Array.isArray(decoded));
+    const mutated = [...(decoded as Rlp[])];
+    mutated[6] = bigintToBytes(huge);
+    const badRaw = bytesToHex(concatBytes([new Uint8Array([0x53]), encodeRlp(mutated)]));
+    assert.throws(() => decodeSponsored(badRaw), /uint256/);
+  });
+
+  it("rejects deeply nested RLP, negative bigints, zero sender in payerDigest, and invalid fee bounds (L-05)", () => {
+    // 40 nested single-element lists: 0xc1 repeated 39 times + 0xc0
+    const deep = new Uint8Array(40);
+    deep.fill(0xc1, 0, 39);
+    deep[39] = 0xc0;
+    assert.throws(() => decodeRlp(deep), /nesting depth/);
+    assert.throws(() => bigintToBytes(-1n), /negative/);
+    assert.throws(() => payerDigest(tx, "0x0000000000000000000000000000000000000000"), /non-zero/);
+    assert.throws(() => effectiveGasPrice(1n, 5n, 10n), /maxFeePerGas < maxPriorityFeePerGas/);
+    assert.throws(() => effectiveGasPrice(-1n, 5n, 1n), /non-negative/);
   });
 });
 

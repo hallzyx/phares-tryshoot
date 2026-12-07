@@ -1,15 +1,20 @@
 import { isAddress, type Hex } from "viem";
 import { walletFrom } from "../src/chain.ts";
-import { envKey, envString, loadEnv, optionalKey } from "../src/env.ts";
+import { envKey, envString, loadEnv } from "../src/env.ts";
 
 loadEnv();
-const which = (process.argv[2] ?? "ACCOUNT_A_PRIVATE_KEY").toUpperCase();
-const keyName = which.startsWith("0X") ? "" : which.includes("PRIVATE") ? which : `ACCOUNT_${which.replace(/^ACCOUNT_/, "")}_PRIVATE_KEY`;
-const key = keyName ? envKey(keyName) : (process.argv[2] as Hex);
-if (!keyName && !optionalKey("DEPLOYER_PRIVATE_KEY")) {
-  throw new Error("Pass A, B, C, or a PRIVATE_KEY env name");
+const rawArg = (process.argv[2] ?? "ACCOUNT_A_PRIVATE_KEY").trim();
+if (rawArg.startsWith("0x") || rawArg.startsWith("0X")) {
+  throw new Error("Do not pass raw private keys on argv. Pass A, B, C, DEPLOYER, or an *_PRIVATE_KEY env var name.");
 }
-const { account, client } = walletFrom(keyName ? envKey(keyName) : key);
+const upper = rawArg.toUpperCase();
+const keyName =
+  upper === "DEPLOYER"
+    ? "DEPLOYER_PRIVATE_KEY"
+    : upper.includes("PRIVATE")
+      ? upper
+      : `ACCOUNT_${upper.replace(/^ACCOUNT_/, "")}_PRIVATE_KEY`;
+const { account, client } = walletFrom(envKey(keyName));
 const toEnv = process.env.ACTIVATION_TO;
 const to = toEnv && isAddress(toEnv) ? toEnv : account.address;
 const data = (process.env.ACTIVATION_DATA ?? "0x") as Hex;

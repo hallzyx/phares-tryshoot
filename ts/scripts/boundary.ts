@@ -1,7 +1,7 @@
 import { encodeFunctionData } from "viem";
 import { probeAbi, sponsorReadAbi } from "../src/abi.ts";
 import { atlanticChain, publicClient } from "../src/chain.ts";
-import { envAddress, envBigint, envKey, loadEnv } from "../src/env.ts";
+import { envAddress, envBigint, envKey, loadEnv, optionalKey } from "../src/env.ts";
 import { attributeSponsoredFee } from "../src/feeAttribution.ts";
 import { broadcastSponsored, buildSponsored, pingData, revertData } from "../src/sendSponsored.ts";
 import { privateKeyToAccount } from "viem/accounts";
@@ -54,18 +54,30 @@ if (revertReceipt.status !== "reverted") console.log("Expected the body to rever
 if (after >= mid) throw new Error("app revert did not keep the quota debit");
 
 const block = await client.getBlock({ blockNumber: receipt.blockNumber });
-const raw = await rawTransaction(ping.hash);
-if (raw) {
-  const report = await attributeSponsoredFee({
-    raw,
-    gasUsed: receipt.gasUsed,
-    baseFeePerGas: block.baseFeePerGas ?? 0n,
+const rpcRaw = await rawTransaction(ping.hash);
+const raw = rpcRaw ?? ping.raw;
+const report = await attributeSponsoredFee({
+  raw,
+  gasUsed: receipt.gasUsed,
+  baseFeePerGas: block.baseFeePerGas ?? 0n,
+});
+console.log(report.summary);
+console.log(`body payer ${report.payer} policy sponsor ${payer} (source=${rpcRaw ? "rpc" : "local-tx-body"})`);
+
+const keyC = optionalKey("ACCOUNT_C_PRIVATE_KEY");
+if (keyC) {
+  const senderC = privateKeyToAccount(keyC).address;
+  const quotaCBefore = await client.readContract({ address: payer, abi: sponsorReadAbi, functionName: "userQuota", args: [senderC] });
+  const cResult = await submit(keyC, pingData(), "C zero-quota unauthorized").catch((error: unknown) => {
+    console.log(`C unauthorized rejected before inclusion: ${errorText(error)}`);
+    return null;
   });
-  console.log(report.summary);
-  console.log(`body payer ${report.payer} policy sponsor ${payer}`);
-} else {
-  console.log("RPC did not return a raw 0x53 transaction. Record the hash and run fee-attribution.ts if a raw endpoint is available.");
-  console.log(`ping hash ${ping.hash}`);
+  if (cResult) {
+    const cReceipt = await client.waitForTransactionReceipt({ hash: cResult.hash });
+    console.log(`C zero-quota included with status ${cReceipt.status}. A valid block should not include a willPay rejection.`);
+  }
+  const quotaCAfter = await client.readContract({ address: payer, abi: sponsorReadAbi, functionName: "userQuota", args: [senderC] });
+  console.log(JSON.stringify({ step: "C unauthorized", senderC, quotaCBefore: quotaCBefore.toString(), quotaCAfter: quotaCAfter.toString() }));
 }
 
 async function submit(fromKey: `0x${string}`, data: `0x${string}`, label: string) {

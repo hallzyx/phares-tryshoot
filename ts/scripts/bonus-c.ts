@@ -1,6 +1,5 @@
 import type { Address } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { probeAbi } from "../src/abi.ts";
 import { SPONSOR_REGISTRY, atlanticChain, loadArtifact, publicClient, walletFrom } from "../src/chain.ts";
 import { envAddress, envBigint, envKey, loadEnv, optionalKey } from "../src/env.ts";
 import { broadcastSponsored, buildSponsored, pingData, selectorOf } from "../src/sendSponsored.ts";

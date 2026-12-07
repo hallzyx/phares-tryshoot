@@ -246,7 +246,7 @@ contract PolicySponsorTest is Test {
         assertTrue(sponsor.willPay(_ctx(alice, 1, GAS_LIMIT, probe.ping.selector, "")));
         vm.prank(alice, alice);
         assertFalse(sponsor.willPay(_ctx(alice, 2, GAS_LIMIT, probe.ping.selector, "")));
-        uint256 period = block.timestamp / sponsor.periodSeconds();
+        uint256 period = sponsor.currentPeriod();
         assertEq(sponsor.periodSpent(alice, period), reserve);
     }
 

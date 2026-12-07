@@ -19,4 +19,10 @@ describe("fee attribution", () => {
     assert.match(report.summary, /does not repeat the payer/);
     assert.match(report.summary, /body reverts/);
   });
+
+  it("rejects negative gasUsed, negative baseFee, and gasUsed exceeding gasLimit (L-05)", async () => {
+    await assert.rejects(() => attributeSponsoredFee({ raw: RAW, gasUsed: -1n, baseFeePerGas: 7n }), /non-negative/);
+    await assert.rejects(() => attributeSponsoredFee({ raw: RAW, gasUsed: 21_000n, baseFeePerGas: -1n }), /non-negative/);
+    await assert.rejects(() => attributeSponsoredFee({ raw: RAW, gasUsed: 50_001n, baseFeePerGas: 7n }), /exceeds gasLimit/);
+  });
 });

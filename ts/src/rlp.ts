@@ -1,5 +1,7 @@
 export type Rlp = Uint8Array | Rlp[];
 
+const MAX_RLP_DEPTH = 32;
+
 export function isBytes(item: Rlp): item is Uint8Array {
   return item instanceof Uint8Array;
 }
@@ -22,7 +24,7 @@ export function rlpUint(value: bigint): Uint8Array {
 }
 
 export function decodeRlp(input: Uint8Array): Rlp {
-  const { item, next } = readItem(input, 0);
+  const { item, next } = readItem(input, 0, 0);
   if (next !== input.length) throw new Error("rlp has trailing bytes");
   return item;
 }
@@ -42,7 +44,8 @@ function prefixLength(offset: number, payload: Uint8Array): Uint8Array {
   return out;
 }
 
-function readItem(input: Uint8Array, offset: number): { item: Rlp; next: number } {
+function readItem(input: Uint8Array, offset: number, depth: number): { item: Rlp; next: number } {
+  if (depth > MAX_RLP_DEPTH) throw new Error("rlp nesting depth exceeded");
   if (offset >= input.length) throw new Error("rlp truncated");
   const prefix = input[offset];
   if (prefix < 0x80) return { item: input.slice(offset, offset + 1), next: offset + 1 };
@@ -65,21 +68,22 @@ function readItem(input: Uint8Array, offset: number): { item: Rlp; next: number 
   }
   if (prefix <= 0xf7) {
     const len = prefix - 0xc0;
-    return readList(input, offset + 1, len);
+    return readList(input, offset + 1, len, depth + 1);
   }
   const lenOfLen = prefix - 0xf7;
   const { len, next } = readLen(input, offset + 1, lenOfLen);
   if (len <= 55) throw new Error("non-canonical long list");
-  return readList(input, next, len);
+  return readList(input, next, len, depth + 1);
 }
 
-function readList(input: Uint8Array, start: number, len: number): { item: Rlp; next: number } {
+function readList(input: Uint8Array, start: number, len: number, depth: number): { item: Rlp; next: number } {
+  if (depth > MAX_RLP_DEPTH) throw new Error("rlp nesting depth exceeded");
   const end = start + len;
   assertRange(input, end);
   const items: Rlp[] = [];
   let cursor = start;
   while (cursor < end) {
-    const child = readItem(input, cursor);
+    const child = readItem(input, cursor, depth);
     if (child.next > end) throw new Error("rlp list child overruns list");
     items.push(child.item);
     cursor = child.next;
@@ -101,6 +105,7 @@ function assertRange(input: Uint8Array, end: number) {
 }
 
 export function bigintToBytes(value: bigint): Uint8Array {
+  if (value < 0n) throw new Error("bigint is negative");
   if (value === 0n) return new Uint8Array();
   let hex = value.toString(16);
   if (hex.length % 2) hex = `0${hex}`;
