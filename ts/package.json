@@ -1,0 +1,28 @@
+{
+  "name": "pharos-policy-sponsor",
+  "private": true,
+  "type": "module",
+  "description": "Type 0x53 encoder and PolicySponsor tooling for Pharos Atlantic.",
+  "scripts": {
+    "test": "tsx --test test/**/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "preflight": "tsx scripts/preflight.ts",
+    "check-activation": "tsx scripts/check-activation.ts",
+    "activate": "tsx scripts/activate.ts",
+    "deploy": "tsx scripts/deploy-sponsor.ts",
+    "deposit": "tsx scripts/deposit.ts",
+    "send": "tsx scripts/send-sponsored.ts",
+    "boundary": "tsx scripts/boundary.ts",
+    "control-tx": "tsx scripts/control-tx.ts",
+    "bonus-c": "tsx scripts/bonus-c.ts",
+    "fee": "tsx scripts/fee-attribution.ts"
+  },
+  "dependencies": {
+    "viem": "^2.39.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  }
+}

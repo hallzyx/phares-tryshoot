@@ -1,0 +1,31 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  forge-and-ts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.10.1
+      - run: forge install foundry-rs/forge-std@v1.17.0 --no-commit
+      - run: forge install OpenZeppelin/openzeppelin-contracts@v5.2.0 --no-commit
+      - run: forge test
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ts/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: ts
+      - run: pnpm test
+        working-directory: ts
+      - run: pnpm typecheck
+        working-directory: ts

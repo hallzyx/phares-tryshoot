@@ -1,0 +1,25 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.pem
+broadcast/
+
+# build
+cache/
+out/
+ts/node_modules/
+ts/dist/
+coverage/
+
+# forge deps are installed with `forge install` (see README)
+lib/
+
+# live deployment output may contain addresses; not keys, but keep local
+deployments/*.json
+
+# editor
+.idea/
+.vscode/
+*.swp
+.DS_Store
