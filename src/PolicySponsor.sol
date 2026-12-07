@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
+import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ISponsor} from "./interfaces/ISponsor.sol";
@@ -16,7 +16,7 @@ import {ISponsorRegistry} from "./interfaces/ISponsorRegistry.sol";
 ///      charged `gasUsed * effectiveGasPrice`, which is at most that product when `maxFeePerGas`
 ///      is at least the base fee. This contract does not custody the vault; `SponsorRegistry.lock`
 ///      does. Admins must keep `globalCap` inside what the vault can actually settle.
-contract PolicySponsor is ISponsor, AccessControl, EIP712 {
+contract PolicySponsor is ISponsor, AccessControlDefaultAdminRules, EIP712 {
     bytes32 public constant POLICY_ROLE = keccak256("POLICY_ROLE");
     bytes32 public constant QUOTA_ROLE = keccak256("QUOTA_ROLE");
 
@@ -166,10 +166,12 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         _status = _NOT_ENTERED;
     }
 
-    constructor(address admin, address registry_, address initialSigner) EIP712("PolicySponsor", "1") {
+    constructor(address admin, address registry_, address initialSigner)
+        EIP712("PolicySponsor", "1")
+        AccessControlDefaultAdminRules(1 days, admin)
+    {
         if (admin == address(0) || registry_ == address(0)) revert ZeroAddress();
         registry = registry_;
-        _grantRole(DEFAULT_ADMIN_ROLE, admin);
         _grantRole(POLICY_ROLE, admin);
         _grantRole(QUOTA_ROLE, admin);
         if (initialSigner != address(0)) {
@@ -469,8 +471,13 @@ contract PolicySponsor is ISponsor, AccessControl, EIP712 {
         emit BreakerReset(msg.sender);
     }
 
-    function supportsInterface(bytes4 interfaceId) public view override(AccessControl) returns (bool) {
-        return interfaceId == type(ISponsor).interfaceId || AccessControl.supportsInterface(interfaceId);
+    function supportsInterface(bytes4 interfaceId)
+        public
+        view
+        override(AccessControlDefaultAdminRules)
+        returns (bool)
+    {
+        return interfaceId == type(ISponsor).interfaceId || super.supportsInterface(interfaceId);
     }
 
     function _consume(Decision memory decision) private {

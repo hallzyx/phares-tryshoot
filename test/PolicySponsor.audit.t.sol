@@ -3,6 +3,7 @@ pragma solidity 0.8.30;
 
 import {Test} from "forge-std/Test.sol";
 import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
+import {IAccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/IAccessControlDefaultAdminRules.sol";
 import {ISponsor} from "../src/interfaces/ISponsor.sol";
 import {PolicySponsor} from "../src/PolicySponsor.sol";
 import {IdentityProbe} from "../src/demo/IdentityProbe.sol";
@@ -65,6 +66,36 @@ contract PolicySponsorAuditTest is Test {
         sponsor.setTargetAllowed(address(probe), true);
         sponsor.setSelectorAllowed(address(probe), probe.ping.selector, true);
         vm.stopPrank();
+    }
+
+    /// @notice I-01: DEFAULT_ADMIN_ROLE transfer requires a delay and acceptance; direct grant is blocked.
+    function test_I01_defaultAdminTransferRequiresDelayAndAcceptance() public {
+        address newAdmin = makeAddr("newAdmin");
+        bytes32 adminRole = sponsor.DEFAULT_ADMIN_ROLE();
+
+        vm.expectRevert(IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminRules.selector);
+        vm.prank(admin);
+        sponsor.grantRole(adminRole, newAdmin);
+
+        vm.prank(admin);
+        sponsor.beginDefaultAdminTransfer(newAdmin);
+
+        (, uint48 acceptSchedule) = sponsor.pendingDefaultAdmin();
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IAccessControlDefaultAdminRules.AccessControlEnforcedDefaultAdminDelay.selector, acceptSchedule
+            )
+        );
+        vm.prank(newAdmin);
+        sponsor.acceptDefaultAdminTransfer();
+
+        vm.warp(block.timestamp + 1 days + 1);
+        vm.prank(newAdmin);
+        sponsor.acceptDefaultAdminTransfer();
+
+        assertEq(sponsor.defaultAdmin(), newAdmin);
+        assertFalse(sponsor.hasRole(adminRole, admin));
+        assertTrue(sponsor.hasRole(adminRole, newAdmin));
     }
 
     /// @notice H-01: Vault deposit, maxGasPrice config, withdraw, claim, and native rescue all work

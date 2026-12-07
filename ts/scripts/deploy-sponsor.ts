@@ -38,12 +38,22 @@ const quotaA = envBigint("USER_A_QUOTA_WEI", "200000000000000000");
 const quotaB = envBigint("USER_B_QUOTA_WEI", "200000000000000000");
 const accountA = optionalKey("ACCOUNT_A_PRIVATE_KEY");
 const accountB = optionalKey("ACCOUNT_B_PRIVATE_KEY");
+const selectorGasCap = envBigint("SELECTOR_GAS_CAP", "200000");
 
+await write(sponsorArt.abi, sponsor, "setPaused", [true]);
 await write(sponsorArt.abi, sponsor, "setGlobalCap", [cap]);
 await write(sponsorArt.abi, sponsor, "creditGlobal", [credit]);
 await write(sponsorArt.abi, sponsor, "setTargetAllowed", [probe, true]);
 await write(sponsorArt.abi, sponsor, "setSelectorAllowed", [probe, selectorOf(ping), true]);
 await write(sponsorArt.abi, sponsor, "setSelectorAllowed", [probe, selectorOf(boom), true]);
+await write(sponsorArt.abi, sponsor, "setSelectorGasCap", [probe, selectorOf(ping), selectorGasCap]);
+await write(sponsorArt.abi, sponsor, "setSelectorGasCap", [probe, selectorOf(boom), selectorGasCap]);
+if (process.env.MAX_RESERVE_PER_TX) {
+  await write(sponsorArt.abi, sponsor, "setMaxReservePerTx", [BigInt(process.env.MAX_RESERVE_PER_TX)]);
+}
+if (process.env.REGISTRY_MAX_GAS_PRICE) {
+  await write(sponsorArt.abi, sponsor, "setRegistryMaxGasPrice", [BigInt(process.env.REGISTRY_MAX_GAS_PRICE)]);
+}
 if (accountA) {
   const user = privateKeyToAccount(accountA).address;
   await write(sponsorArt.abi, sponsor, "creditUser", [user, quotaA]);
@@ -55,6 +65,7 @@ if (accountB) {
   await write(sponsorArt.abi, sponsor, "creditUser", [user, quotaB]);
   console.log(`Account B ${user} quota ${quotaB}`);
 }
+await write(sponsorArt.abi, sponsor, "setPaused", [false]);
 
 const out = {
   chainId: client.chain?.id,

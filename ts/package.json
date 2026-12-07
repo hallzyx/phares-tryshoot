@@ -11,6 +11,7 @@
     "activate": "tsx scripts/activate.ts",
     "deploy": "tsx scripts/deploy-sponsor.ts",
     "deposit": "tsx scripts/deposit.ts",
+    "vault": "tsx scripts/vault.ts",
     "send": "tsx scripts/send-sponsored.ts",
     "boundary": "tsx scripts/boundary.ts",
     "control-tx": "tsx scripts/control-tx.ts",

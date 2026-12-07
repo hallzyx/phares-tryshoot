@@ -19,7 +19,7 @@
 | High | 3 | 3 | 0 |
 | Medium | 6 | 6 | 0 |
 | Low | 5 | 5 | 0 |
-| Info | 3 | — | 3 (documented design/operational risks) |
+| Info | 3 | 2 | 1 (documented design trade-off) |
 
 | ID | Severity | Title | Location | Status |
 | --- | --- | --- | --- | --- |
@@ -37,9 +37,9 @@
 | L-03 | Low | Constructor accepts `registry_ == address(0)` on an immutable field, permanently bricking deposits | `src/PolicySponsor.sol` | Fixed |
 | L-04 | Low | Missing events and zero-amount validation on configuration and credit setters | `src/PolicySponsor.sol` | Fixed |
 | L-05 | Low | TypeScript codec & script hardening (RLP nesting DoS, negative `bigintToBytes`, `yParity` fallback, fee bounds, `activate.ts` argv key leak, dead `reconstruct`) | `ts/src/rlp.ts`, `ts/src/sponsoredTx.ts`, `ts/src/feeAttribution.ts`, `ts/scripts/*` | Fixed |
-| I-01 | Info | Governance centralization (`DEFAULT_ADMIN_ROLE` single-step / renounce) and replenishable `globalCap` semantics | `src/PolicySponsor.sol` | Pending (optional hardening) |
+| I-01 | Info | Governance centralization (`DEFAULT_ADMIN_ROLE` single-step / renounce) and replenishable `globalCap` semantics | `src/PolicySponsor.sol` | Fixed (`AccessControlDefaultAdminRules` via `composer-2.5`; replenishable `globalCap` documented) |
 | I-02 | Info | `tx.origin == msg.sender` behavior under `0x53` (EOA / EIP-7702 depth-1 calls vs direct EOA calls and contract `preview()`) | `src/PolicySponsor.sol` | Documented / Accepted |
-| I-03 | Info | Mempool front-running of shared `creditGlobal` / policy tightening, worst-case over-accounting, and deploy script wiring for new caps/registry methods | `src/PolicySponsor.sol`, `ts/scripts/deploy-sponsor.ts`, `ts/src/abi.ts` | Pending (script wiring) |
+| I-03 | Info | Mempool front-running of shared `creditGlobal` / policy tightening, worst-case over-accounting, and deploy-script wiring for new caps/registry methods | `src/PolicySponsor.sol`, `ts/scripts/deploy-sponsor.ts`, `ts/scripts/vault.ts`, `ts/src/abi.ts` | Fixed (paused deploy + selector caps + `vault.ts` via `composer-2.5`) |
 
 ---
 
@@ -218,15 +218,13 @@
 
 ---
 
-## Informational Notes (Remaining / Pending Follow-Up)
+## Informational Notes (Follow-Up & Accepted Risks)
 
-### [I-01] Governance centralization and replenishable `globalCap` — *Pending (optional hardening)*
+### [I-01] Governance centralization and replenishable `globalCap` — *Fixed (two-step admin); replenishable cap documented*
 
-- `DEFAULT_ADMIN_ROLE` controls role grants, registry withdrawals, native rescue, and quota unfreezing, using standard single-step `AccessControl` (which allows accidental `renounceRole` or mistyped role transfer).
-- `globalCap` caps concurrent unspent `globalRemaining`, not lifetime `totalGlobalCredited`. A `QUOTA_ROLE` key can top up `globalRemaining` back to `globalCap` after users spend.
-- **Exact recommended fix (optional follow-up):**
-  1. In `src/PolicySponsor.sol`, replace `AccessControl` with OpenZeppelin `AccessControlDefaultAdminRules(initialDelay, admin)` (with `supportsInterface` overriding `AccessControlDefaultAdminRules`), enforcing two-step delayed admin transfer and preventing zero-admin lockout.
-  2. Optionally add `uint256 public lifetimeGlobalCap;` checked against `totalGlobalCredited + amount` in `src/PolicySponsor.sol::creditGlobal` if hard lifetime exposure capping is desired in addition to concurrent `globalCap`.
+- `DEFAULT_ADMIN_ROLE` controls role grants, registry withdrawals, native rescue, and quota unfreezing.
+- **Fix (delegated to `composer-2.5` subagent, auditor-reviewed):** Migrated `src/PolicySponsor.sol` from `AccessControl` to OpenZeppelin `AccessControlDefaultAdminRules(1 days, admin)`, preserving the 3-argument constructor and 30,000-gas ERC-165 probes. Direct `grantRole(DEFAULT_ADMIN_ROLE, ...)` is blocked and admin handoff requires a 1-day delay plus acceptance (verified in `test/PolicySponsor.audit.t.sol::test_I01_defaultAdminTransferRequiresDelayAndAcceptance`).
+- **Accepted trade-off:** `globalCap` continues to bound concurrent unspent `globalRemaining` (replenishable by `QUOTA_ROLE`); keep `QUOTA_ROLE` separate from `DEFAULT_ADMIN_ROLE` and sized against the vault.
 
 ### [I-02] `tx.origin == msg.sender` under type `0x53` — *Documented / Accepted*
 
@@ -235,18 +233,18 @@
   1. An on-chain contract cannot call `preview(ctx)` on behalf of a user (`tx.origin != msg.sender`); `preview` is intended for off-chain `eth_call` with `from = sender`.
   2. An EOA can still invoke `willPay(fakeCtx)` directly via an ordinary non-`0x53` transaction; blast radius is bounded to that EOA's own `userQuota`, `effectivePeriodBudget`, `selectorGasCap`, and `maxReservePerTx` (H-03).
 
-### [I-03] Mempool front-running, worst-case over-accounting, and deploy-script wiring — *Pending (script wiring)*
+### [I-03] Mempool front-running, worst-case over-accounting, and deploy-script wiring — *Fixed (script & ABI wiring); over-accounting documented*
 
-- In a shared global pool where `sum(userQuota) > globalRemaining`, an authorized user can front-run `creditGlobal` or policy tightening (`setPaused`, `setUserBlocked`, `setCaps`).
-- `willPay` reserves `gasLimit * maxFeePerGas` because `gasUsed` and actual settlement are unknown during authorization. Unused reservation is not refunded to `userQuota` or `globalRemaining`, guaranteeing that actual vault spend never exceeds reserved quota.
-- **Exact recommended fix (follow-up):**
-  1. In `ts/scripts/deploy-sponsor.ts`, deploy and configure while paused (`setPaused(true)` -> configure allowlists, `setSelectorGasCap(probe, selectorOf(ping), 200_000n)`, `setSelectorGasCap(probe, selectorOf(boom), 200_000n)`, `setMaxReservePerTx(...)`, optional `setRegistryMaxGasPrice(...)` -> `setPaused(false)`) to eliminate setup-window front-running and activate H-03's per-selector gas caps on Atlantic deployments.
-  2. In `ts/src/abi.ts`, add `withdraw(uint256)` and `setMaxGasPrice(uint256)` to `registryAbi` (and `totalGlobalRevoked`, `userRevoked`, `currentPeriod` to `sponsorReadAbi`), and update `ts/scripts/deploy-sponsor.ts` / `README.md` to expose a CLI helper for `requestRegistryWithdraw`, `claimFromRegistry`, and `withdrawNative`.
+- **Fix (delegated to `composer-2.5` subagent, auditor-reviewed):**
+  1. `ts/scripts/deploy-sponsor.ts` now pauses during configuration (`setPaused(true)` -> configure allowlists, `setSelectorGasCap` for `ping`/`revertAlways`, optional `setMaxReservePerTx` / `setRegistryMaxGasPrice`, quotas -> `setPaused(false)`).
+  2. `ts/src/abi.ts` exposes `withdraw` and `setMaxGasPrice` on `registryAbi` plus `totalGlobalRevoked`, `userRevoked`, and `currentPeriod` on `sponsorReadAbi`.
+  3. Added `ts/scripts/vault.ts` (`pnpm --dir ts vault -- <set-max-gas-price|withdraw|claim|rescue>`) with CLI validation before env loading and BigInt-safe logging (bug caught during auditor diff review and patched via `composer-2.5`).
+- **Accepted trade-off:** Reserving `gasLimit * maxFeePerGas` inside `willPay` intentionally over-accounts relative to `gasUsed * effectiveGasPrice` so actual vault spend never exceeds reserved quota.
 
 ---
 
 ## Verification Results
 
 - **Slither (`0.11.6`) on `src/`:** 3 informational/expected findings remaining (`arbitrary-send-eth` and `low-level-calls` on `DEFAULT_ADMIN_ROLE`-gated `withdrawNative`, and `timestamp` on `voucher.expiry < block.timestamp`). Zero High/Medium/unused-return/missing-zero-check/reentrancy-events findings.
-- **Foundry (`forge test --offline`):** 33 / 33 passed across 4 suites (19 unit tests, 11 audit regression tests, 2 fuzz tests × 256 runs, 1 stateful invariant suite × 80 runs / 2,000 calls / 0 reverts covering `credit`, `spend`, `revoke`, and `changePeriod`).
+- **Foundry (`forge test --offline`):** 34 / 34 passed across 4 suites (19 unit tests, 12 audit regression tests, 2 fuzz tests × 256 runs, 1 stateful invariant suite × 80 runs / 2,000 calls / 0 reverts covering `credit`, `spend`, `revoke`, and `changePeriod`).
 - **TypeScript (`pnpm test && pnpm typecheck`):** 14 / 14 passed across 5 suites; `tsc --noEmit` exited 0 with zero errors.

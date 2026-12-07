@@ -41,6 +41,20 @@ export const registryAbi = [
     inputs: [{ name: "interfaceId", type: "bytes4" }],
     outputs: [{ name: "", type: "bool" }],
   },
+  {
+    type: "function",
+    name: "withdraw",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "amount", type: "uint256" }],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "setMaxGasPrice",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "maxGasPrice", type: "uint256" }],
+    outputs: [],
+  },
 ] as const;
 
 export const sponsorReadAbi = [
@@ -70,6 +84,27 @@ export const sponsorReadAbi = [
   {
     type: "function",
     name: "totalConsumed",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "totalGlobalRevoked",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "userRevoked",
+    stateMutability: "view",
+    inputs: [{ name: "user", type: "address" }],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    type: "function",
+    name: "currentPeriod",
     stateMutability: "view",
     inputs: [],
     outputs: [{ name: "", type: "uint256" }],
