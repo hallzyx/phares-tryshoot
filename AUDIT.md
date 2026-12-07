@@ -2,6 +2,7 @@
 
 - **Target repository:** `/agent/pharos-policy-sponsor`
 - **Audited baseline commit:** `2330453` (`cursor/pharos-policy-sponsor-6294`)
+- **Remediation commit (H-01..L-05):** `e590ee0` (`cursor/pharos-policy-sponsor-6294`)
 - **Specification reference:** [Pharos Sponsored Transactions (`0x53`)](https://github.com/PharosNetwork/pharos-proposal/blob/main/proposals/sponsored_transaction.md)
 - **Scope:**
   - `src/PolicySponsor.sol`
@@ -36,9 +37,9 @@
 | L-03 | Low | Constructor accepts `registry_ == address(0)` on an immutable field, permanently bricking deposits | `src/PolicySponsor.sol` | Fixed |
 | L-04 | Low | Missing events and zero-amount validation on configuration and credit setters | `src/PolicySponsor.sol` | Fixed |
 | L-05 | Low | TypeScript codec & script hardening (RLP nesting DoS, negative `bigintToBytes`, `yParity` fallback, fee bounds, `activate.ts` argv key leak, dead `reconstruct`) | `ts/src/rlp.ts`, `ts/src/sponsoredTx.ts`, `ts/src/feeAttribution.ts`, `ts/scripts/*` | Fixed |
-| I-01 | Info | Governance centralization (`DEFAULT_ADMIN_ROLE` single-step / renounce) and replenishable `globalCap` semantics | `src/PolicySponsor.sol` | Documented |
-| I-02 | Info | `tx.origin == msg.sender` behavior under `0x53` (EOA / EIP-7702 depth-1 calls vs direct EOA calls and contract `preview()`) | `src/PolicySponsor.sol` | Documented |
-| I-03 | Info | Mempool front-running of shared `creditGlobal` / policy tightening and worst-case reservation over-accounting | `src/PolicySponsor.sol` | Documented |
+| I-01 | Info | Governance centralization (`DEFAULT_ADMIN_ROLE` single-step / renounce) and replenishable `globalCap` semantics | `src/PolicySponsor.sol` | Pending (optional hardening) |
+| I-02 | Info | `tx.origin == msg.sender` behavior under `0x53` (EOA / EIP-7702 depth-1 calls vs direct EOA calls and contract `preview()`) | `src/PolicySponsor.sol` | Documented / Accepted |
+| I-03 | Info | Mempool front-running of shared `creditGlobal` / policy tightening, worst-case over-accounting, and deploy script wiring for new caps/registry methods | `src/PolicySponsor.sol`, `ts/scripts/deploy-sponsor.ts`, `ts/src/abi.ts` | Pending (script wiring) |
 
 ---
 
@@ -217,24 +218,30 @@
 
 ---
 
-## Informational Notes (Remaining / Accepted Risks)
+## Informational Notes (Remaining / Pending Follow-Up)
 
-### [I-01] Governance centralization and replenishable `globalCap`
+### [I-01] Governance centralization and replenishable `globalCap` — *Pending (optional hardening)*
 
-- `DEFAULT_ADMIN_ROLE` controls role grants, registry withdrawals, native rescue, and quota unfreezing. Production deployments should assign `DEFAULT_ADMIN_ROLE` to a multisig (optionally behind a timelock) and avoid calling `renounceRole` without a replacement admin.
-- `globalCap` caps concurrent unspent `globalRemaining`, not lifetime `totalGlobalCredited`. A `QUOTA_ROLE` key can top up `globalRemaining` back to `globalCap` after users spend. Keep `QUOTA_ROLE` separate from `DEFAULT_ADMIN_ROLE` and sized appropriately to the vault balance.
+- `DEFAULT_ADMIN_ROLE` controls role grants, registry withdrawals, native rescue, and quota unfreezing, using standard single-step `AccessControl` (which allows accidental `renounceRole` or mistyped role transfer).
+- `globalCap` caps concurrent unspent `globalRemaining`, not lifetime `totalGlobalCredited`. A `QUOTA_ROLE` key can top up `globalRemaining` back to `globalCap` after users spend.
+- **Exact recommended fix (optional follow-up):**
+  1. In `src/PolicySponsor.sol`, replace `AccessControl` with OpenZeppelin `AccessControlDefaultAdminRules(initialDelay, admin)` (with `supportsInterface` overriding `AccessControlDefaultAdminRules`), enforcing two-step delayed admin transfer and preventing zero-admin lockout.
+  2. Optionally add `uint256 public lifetimeGlobalCap;` checked against `totalGlobalCredited + amount` in `src/PolicySponsor.sol::creditGlobal` if hard lifetime exposure capping is desired in addition to concurrent `globalCap`.
 
-### [I-02] `tx.origin == msg.sender` under type `0x53`
+### [I-02] `tx.origin == msg.sender` under type `0x53` — *Documented / Accepted*
 
 - Per `sponsored_transaction.md`, `sender` must have empty code or EIP-7702 delegation code, and the client invokes `willPay` at call depth 1 with `caller = sender` and `origin = sender`. Thus `msg.sender == ctx.sender && tx.origin == msg.sender` permits both EOAs and delegated EOAs during protocol authorization while rejecting contract-mediated spoofing.
 - Two trade-offs remain inherent to EVM visibility inside `willPay`:
   1. An on-chain contract cannot call `preview(ctx)` on behalf of a user (`tx.origin != msg.sender`); `preview` is intended for off-chain `eth_call` with `from = sender`.
   2. An EOA can still invoke `willPay(fakeCtx)` directly via an ordinary non-`0x53` transaction; blast radius is bounded to that EOA's own `userQuota`, `effectivePeriodBudget`, `selectorGasCap`, and `maxReservePerTx` (H-03).
 
-### [I-03] Mempool front-running and worst-case reservation over-accounting
+### [I-03] Mempool front-running, worst-case over-accounting, and deploy-script wiring — *Pending (script wiring)*
 
-- In a shared global pool where `sum(userQuota) > globalRemaining`, an authorized user can front-run `creditGlobal` or policy tightening (`setPaused`, `setUserBlocked`, `setCaps`). Operators should configure per-user period budgets and per-selector gas caps tightly and deploy/reconfigure while paused when atomic batching is not used.
-- `willPay` reserves `gasLimit * maxFeePerGas` because `gasUsed` and actual settlement are unknown during authorization. Unused reservation is not refunded to `userQuota` or `globalRemaining`, which guarantees the "actual fee never exceeds reserved quota" invariant at the cost of conservative accounting.
+- In a shared global pool where `sum(userQuota) > globalRemaining`, an authorized user can front-run `creditGlobal` or policy tightening (`setPaused`, `setUserBlocked`, `setCaps`).
+- `willPay` reserves `gasLimit * maxFeePerGas` because `gasUsed` and actual settlement are unknown during authorization. Unused reservation is not refunded to `userQuota` or `globalRemaining`, guaranteeing that actual vault spend never exceeds reserved quota.
+- **Exact recommended fix (follow-up):**
+  1. In `ts/scripts/deploy-sponsor.ts`, deploy and configure while paused (`setPaused(true)` -> configure allowlists, `setSelectorGasCap(probe, selectorOf(ping), 200_000n)`, `setSelectorGasCap(probe, selectorOf(boom), 200_000n)`, `setMaxReservePerTx(...)`, optional `setRegistryMaxGasPrice(...)` -> `setPaused(false)`) to eliminate setup-window front-running and activate H-03's per-selector gas caps on Atlantic deployments.
+  2. In `ts/src/abi.ts`, add `withdraw(uint256)` and `setMaxGasPrice(uint256)` to `registryAbi` (and `totalGlobalRevoked`, `userRevoked`, `currentPeriod` to `sponsorReadAbi`), and update `ts/scripts/deploy-sponsor.ts` / `README.md` to expose a CLI helper for `requestRegistryWithdraw`, `claimFromRegistry`, and `withdrawNative`.
 
 ---
 
